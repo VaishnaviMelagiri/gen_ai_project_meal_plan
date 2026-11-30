@@ -1,0 +1,10 @@
+# W3005 (redundant DependsOn) fires only on the UsagePlan/ApiKey resources that
+# the SAM transform auto-generates for NutriGenieApi.Auth.UsagePlan — it is not
+# present in our source template and cannot be removed from it.
+# W3660 fires because we attach AWS::ApiGateway::GatewayResponse resources to the
+# SAM implicit API (which manages the OpenAPI Body) to add CORS to 4XX/5XX
+# responses — a supported, intentional pattern here.
+# Ignore both so the lint is clean; all other checks (including errors) stay enabled.
+ignore_checks:
+  - W3005
+  - W3660

@@ -1,0 +1,346 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  NutriGenie — Kit ID-based Meal Plan Generator.
+  5 Lambda functions (meal_api, generate_meal worker, load_patient, save_recipe,
+  history) + API Gateway + S3 + DynamoDB. Async job flow (API + worker),
+  API-key auth, least-privilege IAM.
+
+Parameters:
+  MistralApiKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: >
+      Optional Mistral API key. When provided, generate_meal uses Mistral Small
+      as the primary LLM; when empty it falls back to Amazon Bedrock Nova Micro.
+      Supply at deploy time (sam deploy --parameter-overrides MistralApiKey=...)
+      or via samconfig — never commit a real key.
+  UsdaApiKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: >
+      USDA FoodData Central API key, passed to the worker as USDA_API_KEY for the
+      nutrition lookup fallback. Supply at deploy time — never commit a real key.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 120
+    MemorySize: 512
+    Environment:
+      Variables:
+        DATA_BUCKET: !Ref DataBucket
+        LLM_MODEL_ID: amazon.nova-micro-v1:0
+        MEAL_PLANS_TABLE: !Ref MealPlansTable
+        RECIPES_TABLE: !Ref CustomRecipesTable
+        MISTRAL_API_KEY: !Ref MistralApiKey
+
+Resources:
+
+  # ─── S3 Bucket (data + frontend) ─────────────────────
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'nutrigenie-data-${AWS::AccountId}'
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET]
+            AllowedOrigins: ['*']
+
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'nutrigenie-web-${AWS::AccountId}'
+      WebsiteConfiguration:
+        IndexDocument: index.html
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: PublicRead
+            Effect: Allow
+            Principal: '*'
+            Action: 's3:GetObject'
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+
+  # ─── DynamoDB Table (Meal Plans) ───────────────────
+  MealPlansTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'NutriGenieMealPlans-${AWS::AccountId}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: kit_id
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: kit_id
+          KeyType: HASH
+        - AttributeName: created_at
+          KeyType: RANGE
+
+  # ─── DynamoDB Table (Custom Recipes) ───────────────
+  CustomRecipesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'NutriGenieCustomRecipes-${AWS::AccountId}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: recipe_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: recipe_id
+          KeyType: HASH
+
+  # ─── DynamoDB Table (Async Jobs) ───────────────────
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'NutriGenieJobs-${AWS::AccountId}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: job_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: job_id
+          KeyType: HASH
+
+  # ─── Lambda Functions ───────────────────────────────
+  LoadPatientFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: nutrigenie-load-patient
+      CodeUri: backend/lambdas/load_patient/
+      Handler: lambda_function.lambda_handler
+      MemorySize: 256
+      Timeout: 10
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref DataBucket
+      Events:
+        GetPatient:
+          Type: Api
+          Properties:
+            Path: /patient/{kit_id}
+            Method: GET
+            RestApiId: !Ref NutriGenieApi
+
+  # API-facing: creates a job + invokes the worker async, and serves job status.
+  MealApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: nutrigenie-meal-api
+      CodeUri: backend/lambdas/meal_api/
+      Handler: lambda_function.lambda_handler
+      MemorySize: 256
+      Timeout: 15
+      Environment:
+        Variables:
+          JOBS_TABLE: !Ref JobsTable
+          WORKER_FUNCTION_NAME: !Ref GenerateMealFunction
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref JobsTable
+        - LambdaInvokePolicy:
+            FunctionName: !Ref GenerateMealFunction
+      Events:
+        PostMeal:
+          Type: Api
+          Properties:
+            Path: /meal
+            Method: POST
+            RestApiId: !Ref NutriGenieApi
+            Auth:
+              ApiKeyRequired: true
+        GetMealJob:
+          Type: Api
+          Properties:
+            Path: /meal/{job_id}
+            Method: GET
+            RestApiId: !Ref NutriGenieApi
+            Auth:
+              ApiKeyRequired: true
+
+  # Async worker: runs the full generation pipeline (no API event).
+  GenerateMealFunction:
+    Type: AWS::Serverless::Function
+    # Custom makefile build bundles the IFCT catalog (backend/data/, outside this
+    # CodeUri) into the artifact so nutrition_source can load it at runtime.
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      FunctionName: nutrigenie-generate-meal
+      CodeUri: backend/lambdas/generate_meal/
+      Handler: lambda_function.lambda_handler
+      MemorySize: 1024
+      Timeout: 300
+      Environment:
+        Variables:
+          JOBS_TABLE: !Ref JobsTable
+          USDA_API_KEY: !Ref UsdaApiKey
+          NUTRITION_DATASET_PATH: /var/task/data/indian_nutrition_dataset.json
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref DataBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MealPlansTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CustomRecipesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref JobsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:Converse
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.nova-micro-v1:0'
+
+  SaveRecipeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: nutrigenie-save-recipe
+      CodeUri: backend/lambdas/save_recipe/
+      Handler: lambda_function.lambda_handler
+      MemorySize: 256
+      Timeout: 30
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CustomRecipesTable
+      Events:
+        SaveRecipe:
+          Type: Api
+          Properties:
+            Path: /recipe
+            Method: POST
+            RestApiId: !Ref NutriGenieApi
+
+  HistoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: nutrigenie-history
+      CodeUri: backend/lambdas/history/
+      Handler: lambda_function.lambda_handler
+      MemorySize: 256
+      Timeout: 10
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref MealPlansTable
+      Events:
+        GetHistory:
+          Type: Api
+          Properties:
+            Path: /history/{kit_id}
+            Method: GET
+            RestApiId: !Ref NutriGenieApi
+            Auth:
+              ApiKeyRequired: true
+
+  # ─── CloudFront (HTTPS for the frontend) ───────────
+  FrontendDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: NutriGenie frontend (HTTPS)
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: S3WebsiteOrigin
+            # S3 *website* endpoint must be a custom origin (http-only); strip scheme from WebsiteURL
+            DomainName: !Select [1, !Split ['://', !GetAtt FrontendBucket.WebsiteURL]]
+            CustomOriginConfig:
+              OriginProtocolPolicy: http-only
+              HTTPPort: 80
+              HTTPSPort: 443
+              OriginSSLProtocols:
+                - TLSv1.2
+        DefaultCacheBehavior:
+          TargetOriginId: S3WebsiteOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          ForwardedValues:
+            QueryString: false
+            Cookies:
+              Forward: none
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+
+  # ─── API Gateway ───────────────────────────────────
+  # API-key auth: keys are required per-method (/meal, /meal/{job_id}, /history);
+  # /patient and /recipe stay open. A single usage plan bounds rate/burst/quota.
+  NutriGenieApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: NutriGenieAPI
+      StageName: prod
+      Cors:
+        AllowMethods: "'GET,POST,OPTIONS'"
+        AllowHeaders: "'Content-Type,x-api-key'"
+        AllowOrigin: "'*'"
+      Auth:
+        ApiKeyRequired: false
+        UsagePlan:
+          CreateUsagePlan: PER_API
+          Description: NutriGenie default usage plan
+          Throttle:
+            RateLimit: 10
+            BurstLimit: 20
+          Quota:
+            Limit: 1000
+            Period: DAY
+
+  # CORS on API Gateway's own 4XX/5XX responses (e.g. a 403 from the API-key
+  # check) so the browser can read them as a proper status instead of failing
+  # the fetch at the CORS layer ("Failed to fetch").
+  Default4xxGatewayResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref NutriGenieApi
+      ResponseType: DEFAULT_4XX
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+        gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,x-api-key'"
+
+  Default5xxGatewayResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref NutriGenieApi
+      ResponseType: DEFAULT_5XX
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+        gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,x-api-key'"
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint
+    Value: !Sub 'https://${NutriGenieApi}.execute-api.${AWS::Region}.amazonaws.com/prod'
+  ApiKeyId:
+    Description: >
+      API key id for the usage plan. Retrieve the key value with:
+      aws apigateway get-api-key --api-key <id> --include-value
+    Value: !Ref NutriGenieApiApiKey
+  FrontendUrl:
+    Description: Frontend website URL (HTTP only — use FrontendHttpsUrl on mobile)
+    Value: !GetAtt FrontendBucket.WebsiteURL
+  FrontendHttpsUrl:
+    Description: Frontend HTTPS URL via CloudFront (works on mobile)
+    Value: !Sub 'https://${FrontendDistribution.DomainName}'
+  DataBucket:
+    Description: S3 bucket for patient and nutrition data
+    Value: !Ref DataBucket

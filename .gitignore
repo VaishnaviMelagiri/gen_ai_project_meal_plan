@@ -1,0 +1,49 @@
+# AWS SAM build artifacts
+.aws-sam/
+
+# Secrets — never commit API keys or deploy configs that embed them
+.env
+.env.*
+*.env
+samconfig.toml
+*.key
+mistral_key*
+secrets.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# AWS CLI distribution
+aws/
+
+# Real patient data — never commit patient reports (real or derived).
+# The demo fixture (samples/*.json) is kept local only; it originates from a
+# real IOM report and is not published. samples/README.md explains how to add one.
+patients/
+samples/*.json
+local_data/
+
+# Virtual environments
+venv/
+.venv/
+
+# Node modules
+node_modules/
+
+# Temporary
+/tmp/
+*.zip
+output.json
+
+# Personal interview prep (candid notes — keep out of the public repo)
+INTERVIEW_WALKTHROUGH.md
