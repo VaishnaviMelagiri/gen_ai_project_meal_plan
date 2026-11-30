@@ -1,4 +1,5 @@
-f<div align="center">
+
+<div align="center">
   <h1>NutriGenie by IOM Bioworks</h1>
   <p><b>A serverless, kit-ID-based personalized Indian meal-plan generator</b></p>
 </div>
